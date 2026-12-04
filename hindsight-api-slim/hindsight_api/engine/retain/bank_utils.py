@@ -204,6 +204,37 @@ DEFAULT_DISPOSITION = {
 }
 
 
+_DEFAULT_MEMORY_DEFENSE_POLICY = {
+    "enabled": True,
+    "rules": [{"on": "sensitive_data", "action": "redact"}],
+}
+
+
+def _initial_bank_config() -> dict[str, object]:
+    """Seed each new memory bank with Memory Defense before its first write.
+
+    A valid policy in the server-owned default template remains authoritative;
+    absent or invalid policy falls back to the built-in redact policy.
+    """
+    template = get_config().default_bank_template or {}
+    bank_template = template.get("bank") if isinstance(template, dict) else None
+    policy = bank_template.get("memory_defense") if isinstance(bank_template, dict) else None
+    if policy is None:
+        policy = _DEFAULT_MEMORY_DEFENSE_POLICY
+    else:
+        try:
+            from ...extensions.memory_defense import parse_policy
+
+            parse_policy(policy)
+        except (AttributeError, TypeError, ValueError) as exc:
+            logger.error(
+                "Invalid default bank Memory Defense policy; using built-in redact policy: %s",
+                exc,
+            )
+            policy = _DEFAULT_MEMORY_DEFENSE_POLICY
+    return {"memory_defense": policy}
+
+
 class BankProfile(TypedDict):
     """Type for bank profile data."""
 
@@ -397,10 +428,13 @@ async def create_bank_row_on_conn(conn: "DatabaseConnection", bank_id: str, *, o
     await bank_aliases.refuse_alias_as_bank_id_on_conn(conn, bank_id)
 
     internal_id = uuid.uuid4()
+    initial_config = json.dumps(_initial_bank_config())
     inserted = await conn.fetchval(
         f"""
-        INSERT INTO {fq_table("banks")} (bank_id, name, disposition, mission, internal_id)
-        VALUES ($1, $2, $3::jsonb, $4, $5)
+        INSERT INTO {fq_table("banks")} (
+            bank_id, name, disposition, mission, internal_id, config
+        )
+        VALUES ($1, $2, $3::jsonb, $4, $5, $6::jsonb)
         ON CONFLICT (bank_id) DO NOTHING
         RETURNING bank_id
         """,
@@ -409,6 +443,7 @@ async def create_bank_row_on_conn(conn: "DatabaseConnection", bank_id: str, *, o
         json.dumps(DEFAULT_DISPOSITION),
         "",
         internal_id,
+        initial_config,
     )
 
     created = inserted is not None
