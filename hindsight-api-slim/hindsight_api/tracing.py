@@ -463,6 +463,8 @@ class LLMSpanRecorder:
         cached_tokens: int = 0,
         thoughts_tokens: Optional[int] = None,
         served_by: Optional[str] = None,
+        trace_metadata: dict[str, Any] | None = None,
+        omit_input_output: bool = False,
         **_extra: Any,
     ) -> None:
         """
@@ -539,24 +541,28 @@ class LLMSpanRecorder:
                 # Add custom attributes for Hindsight context
                 span.set_attribute("hindsight.scope", scope)
                 span.set_attribute("hindsight.provider.internal", provider)
+                for key, value in (trace_metadata or {}).items():
+                    span.set_attribute(f"hindsight.llm.{key}", value)
                 # The upstream a gateway (OpenRouter) routed this call to: what lets a
                 # failure rate be attributed to one endpoint rather than the model (#5612).
                 if served_by:
                     span.set_attribute("hindsight.provider.served_by", served_by)
 
                 # Add tool call information if present
-                if tool_calls:
+                if tool_calls and not omit_input_output:
                     span.set_attribute("gen_ai.tool_calls.count", len(tool_calls))
                     # Add tool names as comma-separated list
                     tool_names = [tc.get("name", "") for tc in tool_calls]
                     span.set_attribute("gen_ai.tool_calls.names", ",".join(tool_names))
 
                 # Format messages for GenAI conventions (as JSON)
-                input_messages_json = self._format_messages(messages)
-                output_messages_json = self._format_output(response_content, finish_reason)
+                input_messages_json = None if omit_input_output else self._format_messages(messages)
+                output_messages_json = (
+                    None if omit_input_output else self._format_output(response_content, finish_reason)
+                )
 
                 # Extract system instructions if present
-                system_instructions = self._extract_system_instructions(messages)
+                system_instructions = None if omit_input_output else self._extract_system_instructions(messages)
 
                 # Add event with prompts/completions following v1.37 conventions
                 event_attrs = {}
@@ -575,7 +581,7 @@ class LLMSpanRecorder:
                 )
 
                 # Add individual tool call events with details
-                if tool_calls:
+                if tool_calls and not omit_input_output:
                     for i, tc in enumerate(tool_calls):
                         tool_event_attrs = {
                             "tool.name": tc.get("name", ""),

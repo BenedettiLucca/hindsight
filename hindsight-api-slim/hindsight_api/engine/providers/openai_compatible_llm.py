@@ -51,7 +51,12 @@ from hindsight_api.engine.llm_interface import (
     ProviderContentPolicyError,
     ProviderRateLimitResetError,
 )
-from hindsight_api.engine.llm_trace import LLMResponseUsage, current_response_usage, stash_response_usage
+from hindsight_api.engine.llm_trace import (
+    LLMResponseUsage,
+    _response_usage_trace_kwargs,
+    current_response_usage,
+    stash_response_usage,
+)
 from hindsight_api.engine.llm_transport import (
     build_aiohttp_timeout,
     build_sdk_timeout,
@@ -425,8 +430,9 @@ def record_retried_attempt(
     from hindsight_api.tracing import get_span_recorder
 
     usage = current_response_usage()
-    # Consumed here: a later attempt that dies before any reply (a timeout) would
-    # otherwise attach this attempt's tokens again and count them twice.
+    trace_kwargs = _response_usage_trace_kwargs(usage)
+    # Consume before recording metrics so a later attempt that fails without a reply
+    # cannot attach this attempt's usage again.
     stash_response_usage(None)
     duration = time.perf_counter() - started
     get_metrics_collector().record_llm_call(
@@ -453,6 +459,7 @@ def record_retried_attempt(
         duration=duration,
         error=error,
         served_by=getattr(error, "served_by", None),
+        **trace_kwargs,
     )
 
 
@@ -523,14 +530,40 @@ def _content_or_error(
     return content, choice
 
 
-def _usage_from_openai_response(response: Any) -> LLMResponseUsage:
-    """Extract input / visible-output / cached / reasoning counts from an OpenAI-shaped usage block."""
+def _usage_from_openai_response(
+    response: Any,
+    *,
+    is_openrouter: bool = False,
+    attempt_number: int | None = None,
+) -> LLMResponseUsage:
+    """Extract token usage and, for OpenRouter, per-generation billing metadata."""
     usage = visible_token_usage(response)
+    usage_block = getattr(response, "usage", None)
+    cost_usd = None
+    generation_id = None
+    if is_openrouter:
+        raw_cost = getattr(usage_block, "cost", None) if usage_block else None
+        if raw_cost is None and usage_block:
+            model_extra = getattr(usage_block, "model_extra", None)
+            if isinstance(model_extra, dict):
+                raw_cost = model_extra.get("cost")
+        if raw_cost is not None:
+            try:
+                cost_usd = float(raw_cost)
+            except (TypeError, ValueError, OverflowError):
+                pass
+        response_id = getattr(response, "id", None)
+        if isinstance(response_id, str):
+            generation_id = response_id
     return LLMResponseUsage(
         input_tokens=usage.input_tokens,
         output_tokens=usage.output_tokens,
         cached_tokens=usage.cached_tokens,
         thoughts_tokens=usage.thoughts_tokens,
+        generation_id=generation_id,
+        cost_usd=cost_usd,
+        attempt_number=attempt_number if is_openrouter else None,
+        is_openrouter=is_openrouter,
     )
 
 
@@ -1317,6 +1350,9 @@ class OpenAICompatibleLLM(LLMInterface):
             "model": self.model,
             "messages": [dict(message) for message in messages],
         }
+        is_openrouter = _is_openrouter(self.provider, self.base_url)
+        if is_openrouter:
+            call_params["usage"] = {"include": True}
 
         # Check if model supports reasoning parameter
         is_reasoning_model = self._supports_reasoning_model()
@@ -1411,7 +1447,7 @@ class OpenAICompatibleLLM(LLMInterface):
         # finish_reason=stop instead of an error (#3494). require_parameters limits
         # routing to upstreams that honour every parameter sent. Operator-set
         # provider routing keys win; the provider dict is copied, not mutated.
-        if "response_format" in call_params and _is_openrouter(self.provider, self.base_url):
+        if "response_format" in call_params and is_openrouter:
             body = call_params.setdefault("extra_body", {})
             body["provider"] = {"require_parameters": True, **body.get("provider", {})}
 
@@ -1429,6 +1465,8 @@ class OpenAICompatibleLLM(LLMInterface):
         last_exception = None
 
         for attempt in range(max_retries + 1):
+            if is_openrouter:
+                stash_response_usage(LLMResponseUsage(attempt_number=attempt + 1, is_openrouter=True))
             attempt_started = time.perf_counter()
             # Surface attempt count in worker stage so JSON-schema retry loops
             # are visible from logs (small models on strict structured output
@@ -1445,7 +1483,9 @@ class OpenAICompatibleLLM(LLMInterface):
                         )
                     # Stash usage before parse/validate, which may raise locally
                     # even though the provider charged for these tokens (#2387).
-                    stash_response_usage(_usage_from_openai_response(response))
+                    stash_response_usage(
+                        _usage_from_openai_response(response, is_openrouter=is_openrouter, attempt_number=attempt + 1)
+                    )
 
                     content, first_choice = _content_or_error(
                         response,
@@ -1491,6 +1531,15 @@ class OpenAICompatibleLLM(LLMInterface):
                             # on this path that establishes a deterministic
                             # generation.
                             if attempt < max_retries:
+                                if is_openrouter:
+                                    record_retried_attempt(
+                                        provider=self.provider,
+                                        model=self.model,
+                                        scope=scope,
+                                        messages=messages,
+                                        error=json_err,
+                                        started=attempt_started,
+                                    )
                                 backoff = min(initial_backoff * (2**attempt), max_backoff)
                                 await asyncio.sleep(backoff)
                                 last_exception = json_err
@@ -1526,7 +1575,9 @@ class OpenAICompatibleLLM(LLMInterface):
                         response = await asyncio.wait_for(
                             self._request_client().chat.completions.create(**call_params), timeout=self.timeout
                         )
-                    stash_response_usage(_usage_from_openai_response(response))
+                    stash_response_usage(
+                        _usage_from_openai_response(response, is_openrouter=is_openrouter, attempt_number=attempt + 1)
+                    )
                     result, first_choice = _content_or_error(
                         response,
                         provider=self.provider,
@@ -1590,6 +1641,7 @@ class OpenAICompatibleLLM(LLMInterface):
                     cached_tokens=cached_tokens,
                     thoughts_tokens=thoughts_tokens,
                     served_by=_served_by(response),
+                    **_response_usage_trace_kwargs(current_response_usage()),
                 )
 
                 # Log slow calls
@@ -1699,6 +1751,7 @@ class OpenAICompatibleLLM(LLMInterface):
                                     duration=duration,
                                     finish_reason=None,
                                     error=None,
+                                    **_response_usage_trace_kwargs(current_response_usage()),
                                 )
                             except Exception:
                                 logger.debug("Span recording failed", exc_info=True)
@@ -1715,6 +1768,15 @@ class OpenAICompatibleLLM(LLMInterface):
                         f"APIStatusError ({self.provider}/{self.model}, scope={scope}, "
                         f"attempt {attempt + 1}/{max_retries + 1}): {_summarize_status_error(e)}"
                     )
+                    if is_openrouter:
+                        record_retried_attempt(
+                            provider=self.provider,
+                            model=self.model,
+                            scope=scope,
+                            messages=messages,
+                            error=e,
+                            started=attempt_started,
+                        )
                     await asyncio.sleep(jittered_backoff(attempt, initial_backoff, max_backoff))
                 else:
                     logger.error(

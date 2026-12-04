@@ -135,6 +135,25 @@ class LLMResponseUsage:
     output_tokens: int = 0
     cached_tokens: int = 0
     thoughts_tokens: int = 0
+    generation_id: str | None = None
+    cost_usd: float | None = None
+    attempt_number: int | None = None
+    is_openrouter: bool = False
+
+
+def _response_usage_trace_kwargs(usage: LLMResponseUsage | None) -> dict[str, Any]:
+    """Trace OpenRouter billing metadata without retaining its prompt or completion."""
+    if usage is None or not usage.is_openrouter:
+        return {}
+
+    metadata: dict[str, Any] = {}
+    if usage.generation_id is not None:
+        metadata["or_generation_id"] = usage.generation_id
+    if usage.cost_usd is not None:
+        metadata["or_cost_usd"] = usage.cost_usd
+    if usage.attempt_number is not None:
+        metadata["attempt_number"] = usage.attempt_number
+    return {"trace_metadata": metadata, "omit_input_output": True}
 
 
 # Per-call provider usage, set by providers right after a response is received.
@@ -836,6 +855,8 @@ class LLMTraceRecorder:
         thoughts_tokens: int | None = None,
         input_count: int | None = None,
         structured_input: Any = None,
+        trace_metadata: dict[str, Any] | None = None,
+        omit_input_output: bool = False,
         **_extra: Any,
     ) -> None:
         """Build a trace record from a GenAI call and schedule a DB write."""
@@ -847,6 +868,8 @@ class LLMTraceRecorder:
         started_at = ended_at - timedelta(seconds=max(0.0, duration))
 
         metadata = traced_call_metadata(ctx)
+        if trace_metadata:
+            metadata.update(trace_metadata)
 
         llm_info: dict[str, Any] = {}
         request_params = current_request_context()
@@ -883,13 +906,15 @@ class LLMTraceRecorder:
             # A call that is not a chat (decision, embedding, rerank) hands its request as a
             # structure; ``messages`` then only carries the string form other recorders need.
             input=(
-                structured_input
+                None
+                if omit_input_output
+                else structured_input
                 if structured_input is not None
                 else list(messages)
                 if isinstance(messages, list)
                 else messages
             ),
-            output=None if error is not None else response_content,
+            output=None if omit_input_output or error is not None else response_content,
             error=f"{type(error).__name__}: {error}" if error is not None else None,
             input_tokens=input_tokens or None,
             output_tokens=output_tokens or None,

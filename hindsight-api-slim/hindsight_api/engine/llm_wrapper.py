@@ -1572,6 +1572,7 @@ class LLMProvider:
         # actually set) so the recorder can attach them to either path.
         from ..tracing import get_span_recorder
         from .llm_trace import (
+            _response_usage_trace_kwargs,
             current_response_usage,
             reset_request_context,
             reset_response_usage,
@@ -1646,6 +1647,7 @@ class LLMProvider:
                         thoughts_tokens=usage.thoughts_tokens if usage else 0,
                         duration=time.monotonic() - call_start,
                         error=e,
+                        **_response_usage_trace_kwargs(usage),
                     )
                     raise
 
@@ -1867,6 +1869,7 @@ class LLMProvider:
         # Failures forwarded to the GenAI recorder; successes recorded by providers.
         from ..tracing import get_span_recorder
         from .llm_trace import (
+            _response_usage_trace_kwargs,
             current_response_usage,
             reset_request_context,
             reset_response_usage,
@@ -1930,6 +1933,7 @@ class LLMProvider:
                         thoughts_tokens=usage.thoughts_tokens if usage else 0,
                         duration=time.monotonic() - call_start,
                         error=e,
+                        **_response_usage_trace_kwargs(usage),
                     )
                     raise
 
