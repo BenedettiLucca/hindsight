@@ -155,6 +155,16 @@ def is_transient_remote_error(exc: BaseException) -> bool:
         seen.add(id(link))
         if any(cls.__name__ in _PERMANENT_EXCEPTION_NAMES for cls in type(link).__mro__):
             return False
+        headers = getattr(link, "headers", None)
+        if headers:
+            try:
+                if any(
+                    str(name).casefold() == "x-hindsight-circuit-open" and str(value).casefold() == "true"
+                    for name, value in headers.items()
+                ):
+                    return False
+            except (AttributeError, TypeError, ValueError):
+                pass
         status = status_code_of(link)
         if status is not None:
             return status >= 500 or status in _TRANSIENT_STATUS_CODES
